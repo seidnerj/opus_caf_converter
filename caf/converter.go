@@ -87,6 +87,32 @@ func ConvertOpusToCaf(inputFile string, outputFile string) error {
 		return err
 	}
 
+	// Write the Opus magic cookie (kuki) chunk, matching the 28-byte layout that
+	// Apple's `afconvert -d opus -f caff` emits: seven big-endian int32 fields —
+	// maxFrameSize(2048), sampleRate(48000), framesPerPacket, lookahead(-1000),
+	// channels, 0, 0. CoreAudio/iOS reads this layout. FFmpeg ignores the cookie
+	// body for Opus (it rebuilds OpusHead from the desc + pakt chunks), but the
+	// cookie's mere presence is required for FFmpeg to allocate extradata, without
+	// which the CAF cannot be remuxed back to Ogg ("No extradata present").
+	opusCookie := make([]byte, 28)
+	lookahead := int32(-1000)
+	binary.BigEndian.PutUint32(opusCookie[0:], 2048)
+	binary.BigEndian.PutUint32(opusCookie[4:], 48000)
+	// opusCookie[8:12] (framesPerPacket) is patched below once the frame size is known.
+	binary.BigEndian.PutUint32(opusCookie[12:], uint32(lookahead))
+	binary.BigEndian.PutUint32(opusCookie[16:], uint32(header.Channels))
+	kukiChunkOffset := bufferedWriter.Buffered()
+	kukiChunk := CAFChunk{
+		Header:   CAFChunkHeader{ChunkType: NewFourByteStr("kuki"), ChunkSize: 28},
+		Contents: &UnknownContents{Data: opusCookie},
+	}
+	if err := kukiChunk.Encode(bufferedWriter); err != nil {
+		return err
+	}
+	// Absolute offset of the framesPerPacket field within the kuki body
+	// (12-byte chunk header + 8 bytes into the cookie).
+	kukiFrameSizeOffset := kukiChunkOffset + 12 + 8
+
 	dataOffset := bufferedWriter.Buffered()
 	// Write audio data chunk header
 	dataChunkHeader := CAFChunkHeader{ChunkType: ChunkAudioData, ChunkSize: -1}
@@ -102,6 +128,7 @@ func ConvertOpusToCaf(inputFile string, outputFile string) error {
 
 	// Process audio data
 	var totalBytes int64
+	var lastGranule uint64 // granule position of the final page = total samples incl. pre-skip
 	packetSizes := make([]uint64, 0, 1024) // Pre-allocate slice
 
 	for {
@@ -112,6 +139,7 @@ func ConvertOpusToCaf(inputFile string, outputFile string) error {
 		if err != nil {
 			return err
 		}
+		lastGranule = pageHeader.GranulePosition
 
 		segment := segments[0]
 		index := pageHeader.Index
@@ -141,15 +169,32 @@ func ConvertOpusToCaf(inputFile string, outputFile string) error {
 
 	packetTableLength := calculatePacketTableLength(packetSizes)
 
+	// Derive the priming/valid/remainder frame counts so the CAF faithfully
+	// reproduces the source's encoder delay and end padding:
+	//   priming   = OpusHead pre-skip (samples to discard at the start)
+	//   valid     = output samples = finalGranule - preSkip
+	//   remainder = end padding = totalDecoded - finalGranule
+	// FFmpeg copies priming into the OpusHead pre-skip it rebuilds; CoreAudio uses
+	// it to trim. Without these the first/last few ms of priming play through.
+	preSkip := uint64(header.PreSkip)
+	totalDecoded := uint64(frameSize) * uint64(len(packetSizes))
+	var validFrames, remainderFrames int64
+	if lastGranule >= preSkip {
+		validFrames = int64(lastGranule - preSkip)
+	}
+	if totalDecoded >= lastGranule {
+		remainderFrames = int64(totalDecoded - lastGranule)
+	}
+
 	// Write packet table chunk
 	paktChunk := CAFChunk{
 		Header: CAFChunkHeader{ChunkType: ChunkPacketTable, ChunkSize: int64(packetTableLength)},
 		Contents: &CAFPacketTable{
 			Header: CAFPacketTableHeader{
 				NumberPackets:     int64(len(packetSizes)),
-				NumberValidFrames: int64(int(frameSize) * len(packetSizes)),
-				PrimingFrames:     0,
-				RemainderFrames:   0,
+				NumberValidFrames: validFrames,
+				PrimingFrames:     int32(preSkip),
+				RemainderFrames:   int32(remainderFrames),
 			},
 			Entry: packetSizes,
 		},
@@ -176,6 +221,14 @@ func ConvertOpusToCaf(inputFile string, outputFile string) error {
 		return err
 	}
 	if err := binary.Write(outFile, binary.BigEndian, totalBytes+4); err != nil {
+		return err
+	}
+
+	// Patch framesPerPacket into the kuki cookie now that the frame size is known.
+	if _, err := outFile.Seek(int64(kukiFrameSizeOffset), io.SeekStart); err != nil {
+		return err
+	}
+	if err := binary.Write(outFile, binary.BigEndian, frameSize); err != nil {
 		return err
 	}
 

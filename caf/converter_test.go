@@ -2,6 +2,7 @@ package caf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -10,6 +11,57 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+// opusHeadInfo returns (channels, preSkip) read from an Ogg-Opus file's OpusHead.
+func opusHeadInfo(t *testing.T, path string) (uint8, uint16) {
+	d, err := os.ReadFile(path)
+	require.NoError(t, err)
+	j := bytes.Index(d, []byte("OpusHead"))
+	require.GreaterOrEqual(t, j, 0, "OpusHead not found in %s", path)
+	return d[j+9], binary.LittleEndian.Uint16(d[j+10 : j+12])
+}
+
+// TestFaithfulHeaders verifies the converter writes an iOS-compatible Opus magic
+// cookie (kuki) and carries the source's encoder delay (pre-skip) into the packet
+// table. These are what make the CAF faithful: round-trippable by FFmpeg and
+// trimmed correctly by CoreAudio. See conversation/commit rationale.
+func TestFaithfulHeaders(t *testing.T) {
+	for _, in := range []string{"samples/sample_stereo.opus", "samples/sample_mono_48000.opus"} {
+		t.Run(in, func(t *testing.T) {
+			out := "output_faithful_" + bytes.NewBufferString(in).String()[8:] + ".caf"
+			defer os.Remove(out)
+			require.NoError(t, ConvertOpusToCaf(in, out))
+
+			contents, err := os.ReadFile(out)
+			require.NoError(t, err)
+			var f CAFFileData
+			require.NoError(t, f.Decode(bytes.NewReader(contents)))
+
+			channels, preSkip := opusHeadInfo(t, in)
+
+			var sawKuki, sawPakt bool
+			for _, c := range f.Chunks {
+				switch c.Header.ChunkType {
+				case NewFourByteStr("kuki"):
+					sawKuki = true
+					data := c.Contents.(*UnknownContents).Data
+					require.Len(t, data, 28, "Apple Opus cookie must be 28 bytes")
+					require.Equal(t, uint32(2048), binary.BigEndian.Uint32(data[0:]))
+					require.Equal(t, uint32(48000), binary.BigEndian.Uint32(data[4:]))
+					require.Equal(t, int32(-1000), int32(binary.BigEndian.Uint32(data[12:])))
+					require.Equal(t, uint32(channels), binary.BigEndian.Uint32(data[16:]))
+				case ChunkPacketTable:
+					sawPakt = true
+					pt := c.Contents.(*CAFPacketTable)
+					require.Equal(t, int32(preSkip), pt.Header.PrimingFrames,
+						"pakt priming frames must equal source OpusHead pre-skip")
+				}
+			}
+			require.True(t, sawKuki, "output must contain a kuki chunk")
+			require.True(t, sawPakt, "output must contain a pakt chunk")
+		})
+	}
+}
 
 // memoryUsage returns the current memory usage in bytes
 func memoryUsage() uint64 {
